@@ -59,8 +59,8 @@ const NYSE_HOLIDAYS = new Set(['2027-01-01']);
 const UNDERLYINGS = [
   { key: 'SPY', venue: 'us', pricePath: '/v1/assets/stock/SPY/prices', strikeStep: 5 },
   { key: 'QQQ', venue: 'us', pricePath: '/v1/assets/stock/QQQ/prices', strikeStep: 5 },
-  { key: 'BTC', venue: 'deribit', pricePath: '/v1/assets/crypto/btc/prices', strikeStep: 1000, qtyStep: 0.01 },
-  { key: 'ETH', venue: 'deribit', pricePath: '/v1/assets/crypto/eth/prices', strikeStep: 50, qtyStep: 0.1 },
+  { key: 'BTC', venue: 'deribit', pricePath: '/v1/assets/crypto/btc/prices', strikeStep: 1000, qtyStep: 0.01, qtyCap: 0.5 },
+  { key: 'ETH', venue: 'deribit', pricePath: '/v1/assets/crypto/eth/prices', strikeStep: 50, qtyStep: 0.1, qtyCap: 5 },
 ];
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -223,6 +223,8 @@ async function openSpread(state, u, dir, spot, equity) {
     const budget = equity * DERIBIT_BUDGET_FRAC;
     qty = Math.floor((budget / debitPerUnit) / u.qtyStep) * u.qtyStep;
     qty = Math.round(qty / u.qtyStep) * u.qtyStep;
+    // Venue volume caps partially fill oversized option orders; stay small.
+    if (qty > u.qtyCap) qty = u.qtyCap;
     if (qty < u.qtyStep) qty = u.qtyStep;
     if (qty * debitPerUnit > equity * MAX_PREMIUM_FRAC) {
       console.warn(`[${new Date().toISOString()}] ${u.key} min debit over premium cap, skipped`); return;
@@ -232,8 +234,13 @@ async function openSpread(state, u, dir, spot, equity) {
     console.log(`[${new Date().toISOString()}] ${u.key} opening ${dir > 0 ? 'call' : 'put'} spread contracts=${qty} long=${longSym} short=${shortSym}`);
   }
 
-  // Long leg first: defined risk at every instant.
-  await placeOrder(state, { symbol: longSym, side: 'buy', qty: qtyText(u, qty) });
+  // Long leg first: defined risk at every instant. The short leg is sized to
+  // the long leg's actual fill (venue volume caps can partially fill), so
+  // the short can never exceed the long cover.
+  const longOrder = await placeOrder(state, { symbol: longSym, side: 'buy', qty: qtyText(u, qty) });
+  const filled = Number(longOrder.order?.filled_qty ?? 0);
+  if (u.venue === 'deribit' && !(filled > 0)) { console.warn(`[${new Date().toISOString()}] ${u.key} long leg filled 0, no spread opened`); return; }
+  if (filled > 0) qty = filled; // US fills can report async; short leg then waits for cover
   const spread = {
     longSym, shortSym, qty, dir, entrySpot: spot, debitPerUnit,
     entryAt: Date.now(), shortPlaced: false, shortRetries: 0,
@@ -276,11 +283,24 @@ async function step(state) {
         continue;
       }
       if (!tradable) continue;
+      // Never naked: if the short leg ever exceeds the long cover (partial
+      // fills), buy the excess back immediately.
+      const longQty = Number(longPos?.qty ?? 0);
+      const shortQty = Math.abs(Number(shortPos?.qty ?? 0));
+      if (shortQty > longQty + 1e-9) {
+        const excess = Math.round((shortQty - longQty) / (u.qtyStep ?? 1)) * (u.qtyStep ?? 1);
+        console.warn(`[${new Date().toISOString()}] ${u.key} short exceeds long cover by ${excess}, buying back excess`);
+        try {
+          await placeOrder(state, { symbol: spread.shortSym, side: 'buy', qty: qtyText(u, excess) });
+          spread.qty = longQty; saveState(state);
+        } catch (err) { console.error(`[${new Date().toISOString()}] ${u.key} excess buyback refused: ${err.message}`); }
+        continue;
+      }
       // Retry a refused short leg a few times; long-only stays defined-risk.
-      if (!spread.shortPlaced && spread.shortRetries < 3 && longPos) {
+      if (!spread.shortPlaced && spread.shortRetries < 3 && longPos && longQty > 0) {
         spread.shortRetries += 1;
         try {
-          await placeOrder(state, { symbol: spread.shortSym, side: 'sell', qty: qtyText(u, spread.qty) });
+          await placeOrder(state, { symbol: spread.shortSym, side: 'sell', qty: qtyText(u, Math.min(spread.qty, longQty)) });
           spread.shortPlaced = true; saveState(state);
         } catch (err) { console.error(`[${new Date().toISOString()}] ${u.key} short retry refused: ${err.message}`); }
         continue;
@@ -290,8 +310,12 @@ async function step(state) {
       else if (dir !== 0 && dir !== spread.dir) reason = 'trend flip';
       else if (u.venue === 'deribit' && spread.debitPerUnit > 0) {
         const [lq, sq] = await Promise.all([deribitQuote(spread.longSym), deribitQuote(spread.shortSym)]);
-        if (lq && sq) {
-          const value = lq.bid - sq.ask; // exit value: sell long at bid, buy short at ask
+        let value = null;
+        if (lq && sq) value = lq.bid - sq.ask; // exit value: sell long at bid, buy short at ask
+        else if (longPos?.mark_price != null && shortPos?.mark_price != null) {
+          value = Number(longPos.mark_price) - Number(shortPos.mark_price); // venue marks as fallback
+        }
+        if (value !== null && Number.isFinite(value)) {
           if (value >= spread.debitPerUnit * TP_MULT) reason = `take profit value=${value.toFixed(2)} debit=${spread.debitPerUnit.toFixed(2)}`;
           else if (value <= spread.debitPerUnit * SL_MULT) reason = `stop value=${value.toFixed(2)} debit=${spread.debitPerUnit.toFixed(2)}`;
         }
