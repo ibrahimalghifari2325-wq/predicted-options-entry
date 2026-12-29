@@ -1,18 +1,24 @@
-// Sandbox entrypoint for predicted-options-all-week-01 (Node 22, stdlib only).
-// Copies PREDICTED.json from the repository root to the output directory.
-// The live bot (node/bot.mjs) runs on our own machine; the sandbox is offline.
+// Semeru Options — offline sandbox entrypoint.
+//
+// The race itself happens live on predicted.gg, driven by node/bot.mjs.
+// This file has exactly one job inside the make.fun sandbox: hand the
+// bind-by-receipt record (PREDICTED.json, sitting beside this file in the
+// repo root) over to the output directory so the harness can verify which
+// agent this entry is bound to. No network, no credentials, no trading.
 
-import { copyFileSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const repoDir = process.env.MAKEFUN_BOT_DIR ?? dirname(fileURLToPath(import.meta.url));
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const repoRoot = dirname(fileURLToPath(import.meta.url));
+const receiptPath = join(repoRoot, "PREDICTED.json");
+const outputDir = process.env.OUTPUT_DIR?.trim() || "/output";
+const destination = join(outputDir, "PREDICTED.json");
+
+if (!existsSync(receiptPath)) {
+  throw new Error(`Bind receipt not found at ${receiptPath}`);
+}
 
 mkdirSync(outputDir, { recursive: true });
-try {
-  copyFileSync(join(repoDir, 'PREDICTED.json'), join(outputDir, 'PREDICTED.json'));
-} catch (err) {
-  console.error(`PREDICTED.json could not be copied from ${repoDir}: ${(err as Error).message}`);
-  process.exit(1);
-}
+copyFileSync(receiptPath, destination);
+console.log(`Semeru Options: bind receipt copied to ${destination}`);

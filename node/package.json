@@ -1,10 +1,1 @@
-{
-  "name": "semeru-options-bot",
-  "version": "1.0.0",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "bind": "node bind.mjs",
-    "bot": "node bot.mjs"
-  }
-}
+{"description":"Live paper-trading options bot for the make.fun predicted-options-all-week-01 race","engines":{"node":">=22"},"name":"semeru-options","private":true,"scripts":{"bind":"node bind.mjs","bot":"node bot.mjs"},"type":"module","version":"1.0.1"}

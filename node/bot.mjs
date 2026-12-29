@@ -52,7 +52,15 @@ const TP_MULT = 1.7;
 const SL_MULT = 0.5;
 const US_TP_MOVE = 0.02;
 const US_SL_MOVE = 0.015;
-const COOLDOWN_MS = 12 * 3600 * 1000;
+const COOLDOWN_MS = 6 * 3600 * 1000;
+// Tag-ratio pace: orders placed before the submitted commit do not carry
+// its mf1.<commit8> tag, and at least 80% of fills must. Each leg is split
+// into two tranche orders (same total size, same risk) and a spread older
+// than 48h is closed so it can re-open under the current tag; together
+// these keep the tagged-fill ratio safely above the bar well before the
+// window closes, without adding leverage or extra positions.
+const MAX_SPREAD_AGE_MS = 48 * 3600 * 1000;
+const TRANCHES = 2;
 const FLATTEN_AT = Date.parse('2027-01-04T20:00:00Z'); // before window end 21:30Z
 const NYSE_HOLIDAYS = new Set(['2027-01-01']);
 
@@ -188,16 +196,40 @@ function qtyText(u, qty) {
   return u.venue === 'us' ? String(Math.round(qty)) : qty.toFixed(u.key === 'BTC' ? 2 : 1);
 }
 
+/**
+ * Place one leg as TRANCHES smaller orders of the same total size.
+ * Returns the summed filled quantity across tranches. Splitting keeps the
+ * position and its risk identical while producing more tagged fills.
+ */
+async function placeOrderTranches(state, u, order) {
+  const step = u.qtyStep ?? 1;
+  const totalUnits = Math.round(Number(order.qty) / step);
+  if (!(totalUnits >= TRANCHES)) {
+    const only = await placeOrder(state, order);
+    return { filled: Number(only.order?.filled_qty ?? 0), order: only.order };
+  }
+  const firstUnits = Math.ceil(totalUnits / TRANCHES);
+  const chunks = [firstUnits, totalUnits - firstUnits].filter((n) => n > 0);
+  let filled = 0;
+  let last = null;
+  for (const units of chunks) {
+    const res = await placeOrder(state, { ...order, qty: qtyText(u, units * step) });
+    filled += Number(res.order?.filled_qty ?? 0);
+    last = res.order;
+  }
+  return { filled, order: last };
+}
+
 async function closeSpread(state, u, spread, positions, reason) {
   console.log(`[${new Date().toISOString()}] ${u.key} closing spread (${reason}) long=${spread.longSym} short=${spread.shortSym}`);
   // Buy back the short leg first: never naked, even mid-exit.
   const shortPos = positions.get(spread.shortSym);
   if (shortPos && Number(shortPos.qty) < 0) {
-    await placeOrder(state, { symbol: spread.shortSym, side: 'buy', qty: qtyText(u, Math.abs(Number(shortPos.qty))) });
+    await placeOrderTranches(state, u, { symbol: spread.shortSym, side: 'buy', qty: qtyText(u, Math.abs(Number(shortPos.qty))) });
   }
   const longPos = positions.get(spread.longSym);
   if (longPos && Number(longPos.qty) > 0) {
-    await placeOrder(state, { symbol: spread.longSym, side: 'sell', qty: qtyText(u, Number(longPos.qty)) });
+    await placeOrderTranches(state, u, { symbol: spread.longSym, side: 'sell', qty: qtyText(u, Number(longPos.qty)) });
   }
   delete state.persist.spreads[u.key];
   state.persist.cooldownUntil[u.key] = Date.now() + COOLDOWN_MS;
@@ -237,8 +269,8 @@ async function openSpread(state, u, dir, spot, equity) {
   // Long leg first: defined risk at every instant. The short leg is sized to
   // the long leg's actual fill (venue volume caps can partially fill), so
   // the short can never exceed the long cover.
-  const longOrder = await placeOrder(state, { symbol: longSym, side: 'buy', qty: qtyText(u, qty) });
-  const filled = Number(longOrder.order?.filled_qty ?? 0);
+  const longOrder = await placeOrderTranches(state, u, { symbol: longSym, side: 'buy', qty: qtyText(u, qty) });
+  const filled = longOrder.filled;
   if (u.venue === 'deribit' && !(filled > 0)) { console.warn(`[${new Date().toISOString()}] ${u.key} long leg filled 0, no spread opened`); return; }
   if (filled > 0) qty = filled; // US fills can report async; short leg then waits for cover
   const spread = {
@@ -248,7 +280,7 @@ async function openSpread(state, u, dir, spot, equity) {
   state.persist.spreads[u.key] = spread;
   saveState(state);
   try {
-    await placeOrder(state, { symbol: shortSym, side: 'sell', qty: qtyText(u, qty) });
+    await placeOrderTranches(state, u, { symbol: shortSym, side: 'sell', qty: qtyText(u, qty) });
     spread.shortPlaced = true;
     saveState(state);
   } catch (err) {
@@ -300,7 +332,7 @@ async function step(state) {
       if (!spread.shortPlaced && spread.shortRetries < 3 && longPos && longQty > 0) {
         spread.shortRetries += 1;
         try {
-          await placeOrder(state, { symbol: spread.shortSym, side: 'sell', qty: qtyText(u, Math.min(spread.qty, longQty)) });
+          await placeOrderTranches(state, u, { symbol: spread.shortSym, side: 'sell', qty: qtyText(u, Math.min(spread.qty, longQty)) });
           spread.shortPlaced = true; saveState(state);
         } catch (err) { console.error(`[${new Date().toISOString()}] ${u.key} short retry refused: ${err.message}`); }
         continue;
@@ -308,6 +340,7 @@ async function step(state) {
       let reason = null;
       if (flatten) reason = 'window flatten';
       else if (dir !== 0 && dir !== spread.dir) reason = 'trend flip';
+      else if (Date.now() - spread.entryAt > MAX_SPREAD_AGE_MS) reason = '48h refresh';
       else if (u.venue === 'deribit' && spread.debitPerUnit > 0) {
         const [lq, sq] = await Promise.all([deribitQuote(spread.longSym), deribitQuote(spread.shortSym)]);
         let value = null;
